@@ -24,11 +24,12 @@ covers every artifact.
   ./Classic_Solitair-*.AppImage
   ```
 
-- **Debian / Ubuntu**: install the `.deb` built for your distro (Debian 13 and
-  Ubuntu 24.04); it pulls its Qt6 runtime in through the package manager:
+- **Ubuntu 26.04**: install the `.deb`; it pulls its Qt6 runtime in through
+  the package manager. Older Debian and Ubuntu releases ship a Qt older than
+  the 6.10 the frontend needs, so use the AppImage there:
 
   ```sh
-  sudo apt install ./classic-solitair_*_amd64_debian13.deb   # or …_ubuntu24.04.deb
+  sudo apt install ./classic-solitair_*_amd64_ubuntu26.04.deb
   ```
 
 - **Arch**: install the `.pkg.tar.zst` attached to the release with
@@ -99,7 +100,7 @@ which is what makes 32,768 the whole range. Pick one with "Select Game…", or
 | `sol-frontend` | Shared, platform-free application core for the three frontends — theme discovery, state machine, chrome snapshots. |
 | `soltool` | Asset extraction and theme authoring CLI. |
 | `sol-shell` | Minimal winit dev shell to run presenter + renderer before real frontends. |
-| `sol-qt` | Linux frontend — Qt6/QML chrome via cxx-qt, wgpu playfield. |
+| `sol-qt` | Linux frontend — Qt6/QML chrome via Qt Bridge for Rust, wgpu playfield. |
 | `sol-win32` | Windows frontend — native-windows-gui chrome, Win32 menu bar, wgpu playfield. |
 
 ## Architecture
@@ -232,10 +233,11 @@ macOS shells among them — can be added without touching anything below it.
 
 **Enforced discipline.** The purity is mechanical, not conventional.
 `unsafe_code` is `forbid`-level across the whole workspace, the renderer and the
-dev shell included; only the two native frontends step down to `deny` — `sol-qt`
-for its cxx-qt bridge, `sol-win32` for the wgpu-surface handoff and the raw
-Win32 input path — where a handful of scoped, `// SAFETY:`-commented blocks pass
-native window handles across the FFI boundary. The no-panic set is enforced the
+dev shell and the Qt frontend included (`sol-qt` binds Qt through Qt Bridge for
+Rust, which needs no `unsafe` on our side); only `sol-win32` steps down to
+`deny`, for the wgpu-surface handoff and the raw Win32 input path, where a
+handful of scoped, `// SAFETY:`-commented blocks pass native window handles
+across the FFI boundary. The no-panic set is enforced the
 same way: `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, and slice
 indexing are all `deny`-level clippy lints, so a core crate cannot quietly reach
 for a panic or an unchecked index.
@@ -266,10 +268,16 @@ The asset extraction and theme authoring CLI. Subcommands:
 
 `sol-qt` is the real Linux frontend: Qt6/QML menus, dialogs, and status
 bar (with the current game's seed always visible and copyable) around
-the wgpu-rendered playfield. Building it needs the Qt 6 development
-packages for QtQuick — `qt6-base` and `qt6-declarative` on Arch,
-`qt6-base-dev` and `qt6-declarative-dev` (plus the `qml6-module-qtquick*`
-runtime modules) on Debian/Ubuntu — with `qmake6` on `PATH`.
+the wgpu-rendered playfield. It binds Qt through
+[Qt Bridge for Rust](https://crates.io/crates/qtbridge),
+so building it needs **Qt ≥ 6.10** (6.12 recommended) and a C++ toolchain
+(Qt Bridge compiles its own glue). That means the Qt 6 development packages
+for QtQuick, including Qt's private headers — `qt6-base` and `qt6-declarative`
+on Arch; `qt6-base-dev`, `qt6-declarative-dev`, `qt6-base-private-dev` and
+`qt6-declarative-private-dev` (plus the `qml6-module-qtquick*` runtime
+modules) on Ubuntu 26.04 — with `qmake6` on `PATH`; on distros with an older Qt, install
+one from qt.io (for example with `aqtinstall`) and point `QMAKE` at its
+`qmake6`.
 
 ```sh
 cargo run -p sol-qt                        # default theme, random deal

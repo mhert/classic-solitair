@@ -33,18 +33,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      # sol-qt (cxx-qt) needs Qt to compile: `--all-targets --all-features`
-      # below builds it, including its offscreen --smoke test, which needs
-      # both the dev headers and the runtime QML modules its chrome
-      # imports.
-      - name: Install Qt6
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            qt6-base-dev qt6-declarative-dev \
-            qml6-module-qtqml qml6-module-qtquick \
-            qml6-module-qtquick-controls qml6-module-qtquick-layouts \
-            qml6-module-qtquick-templates qml6-module-qtquick-window
+      # sol-qt needs Qt to compile: `--all-targets --all-features` below
+      # builds it. Qt Bridge for Rust needs Qt >= 6.10, newer than the
+      # runner's apt Qt, so it comes from aqt (its glue is still C++, built
+      # with the runner's toolchain).
+      - uses: ./.github/actions/install-qt
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   deny:
@@ -75,7 +68,7 @@ jobs:
   test:
     name: test / ${{ matrix.os }} / ${{ matrix.crate }}
     runs-on: ${{ matrix.os }}
-    # The GPU crates carry their own higher ceiling: a cold cxx-qt (C++/moc)
+    # The GPU crates carry their own higher ceiling: a cold Qt Bridge (C++/moc)
     # plus wgpu build overruns 30 min on the first, uncached run, after which
     # the build caches and the job returns in a couple of minutes.
     timeout-minutes: ${{ matrix.timeout || 30 }}
@@ -106,29 +99,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - name: Install Qt 6.7.2 via aqt
-        if: matrix.qt
-        # Ubuntu's Qt 6.4.2 hangs the offscreen QtQuick chrome smoke on the
-        # headless runner; 6.7.2 (the version developed against) does not. Pull
-        # it with aqtinstall and point the build and runtime at it. aqt ships
-        # only Qt's own binaries, so install the system libraries QtGui/QtQuick
-        # load at runtime.
-        run: |
-          sudo apt-get update
-          # Dev GL/EGL, not just runtime: aqt's Qt links with -lGL, and the
-          # libGL.so linker symlink only ships in the -dev packages (the apt
-          # qt6-base-dev route used to pull them in transitively).
-          sudo apt-get install -y --no-install-recommends \
-            libgl-dev libegl-dev libxkbcommon0 libfontconfig1 libdbus-1-3 libglib2.0-0
-          pipx install aqtinstall
-          # The linux desktop arch is named linux_gcc_64 for Qt >= 6.7 (plain
-          # gcc_64 matches nothing); glob the created directory rather than
-          # assuming what it is named on disk.
-          aqt install-qt linux desktop 6.7.2 linux_gcc_64 -O "$HOME/Qt"
-          qt=$(ls -d "$HOME"/Qt/6.7.2/*/); qt="${qt%/}"
-          echo "$qt/bin" >> "$GITHUB_PATH"
-          echo "QMAKE=$qt/bin/qmake6" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$qt/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      # Qt Bridge needs Qt >= 6.10; the runner's apt Qt (6.4) is too old.
+      - if: matrix.qt
+        uses: ./.github/actions/install-qt
       - name: Install Mesa software rasterizers
         if: matrix.mesa
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libegl1 libgl1-mesa-dri
@@ -210,11 +183,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # cargo-mutants' baseline build compiles the whole workspace tree,
       # which includes sol-qt's Qt link, even though the coverage and
-      # mutation steps below are both scoped away from it.
-      - name: Install Qt6
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-declarative-dev
+      # mutation steps below are both scoped away from it. Qt Bridge needs
+      # Qt >= 6.10, so not the runner's apt Qt.
+      - uses: ./.github/actions/install-qt
       # Version-pinned for the same reason as cargo-deny above: the
       # pinned versions guard against a compromised tool release, and
       # installing prebuilt binaries (rather than compiling from source)

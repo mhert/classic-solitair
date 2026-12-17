@@ -10,8 +10,8 @@ depends=('qt6-base' 'qt6-declarative')
 makedepends=('rust' 'cargo')
 
 # Disable makepkg's link-time optimization for this package. With `lto`
-# enabled, makepkg adds -flto to CXXFLAGS, so the cc crate compiles cxx-qt's
-# C++ shim libraries as GCC LTO objects (GIMPLE bitcode in .gnu.lto_* ELF
+# enabled, makepkg adds -flto to CXXFLAGS, so the cc crate compiles the C++
+# shim libraries of Qt Bridge (and the CXX-Qt runtime it builds on) as GCC LTO objects (GIMPLE bitcode in .gnu.lto_* ELF
 # sections). rustc links the final binary with its bundled rust-lld, which
 # does not load GCC's LTO plugin and so cannot see the symbols in those
 # objects — the link fails with dozens of
