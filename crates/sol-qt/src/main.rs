@@ -428,6 +428,10 @@ mod tests {
             !stderr.lines().any(|line| line.contains(".qml:")),
             "QML errors:\n{stderr}"
         );
+        assert!(
+            !stderr.contains("smoke check failed"),
+            "smoke self-check failed:\n{stderr}"
+        );
         assert!(output.status.success(), "stderr:\n{stderr}");
     }
 }

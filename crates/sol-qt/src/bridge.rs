@@ -122,6 +122,9 @@ pub mod qobject {
     };
 
     /// The QML-facing playfield object.
+    // Each bool is the backing member of one independent QML property
+    // (Qt Bridge member properties need a field each), not a state machine.
+    #[allow(clippy::struct_excessive_bools)]
     pub struct Playfield {
         seed_text: String,
         score_text: String,
@@ -136,6 +139,9 @@ pub mod qobject {
         /// The application core; `None` when startup failed (the error is
         /// shown via `status_message` and the playfield stays blank).
         app: Option<App>,
+        /// Mirrors `app.is_some()` for QML: a failed startup keeps its
+        /// "Startup failed" status up instead of letting it fade.
+        core_running: bool,
         /// Logical → physical pixel factor of the hosting window.
         dpr: f64,
         /// The Options dialog's rebuilt card-back preview grid; `None` before
@@ -168,6 +174,7 @@ pub mod qobject {
                 won: false,
                 frame_source: String::new(),
                 app: None,
+                core_running: false,
                 dpr: 1.0,
                 back_previews: None,
                 back_frame_epoch: 0,
@@ -205,7 +212,11 @@ pub mod qobject {
                 }
             };
             match App::start(cli.theme.clone(), cli.seed, settings, paths, deliver) {
-                Ok(app) => self.app = Some(app),
+                Ok(app) => {
+                    self.app = Some(app);
+                    self.core_running = true;
+                    self.core_running_changed();
+                }
                 Err(error) => {
                     eprintln!("sol-qt: startup failed: {error:#}");
                     self.show_status(&format!("Startup failed: {error}"));
@@ -230,6 +241,11 @@ pub mod qobject {
         qproperty!("canUndo", Member = can_undo, Notify = can_undo_changed);
         qproperty!("canRedo", Member = can_redo, Notify = can_redo_changed);
         qproperty!("won", Member = won, Notify = won_changed);
+        qproperty!(
+            "coreRunning",
+            Member = core_running,
+            Notify = core_running_changed
+        );
         // Member-based like the rest: Qt Bridge 0.4's getter lookup does
         // not find methods in this module-form `#[qobject]`. QML never
         // writes it; the next frame would overwrite any write anyway.
@@ -268,6 +284,8 @@ pub mod qobject {
         fn can_redo_changed(&mut self);
         #[qsignal]
         fn won_changed(&mut self);
+        #[qsignal]
+        fn core_running_changed(&mut self);
         #[qsignal]
         fn frame_source_changed(&mut self);
         #[qsignal]
