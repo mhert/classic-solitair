@@ -16,6 +16,7 @@ sol-render-wgpu = { path = "../sol-render-wgpu" }
 sol-session = { path = "../sol-session" }
 sol-theme = { path = "../sol-theme" }
 anyhow.workspace = true
+base64.workspace = true
 thiserror.workspace = true
 pollster.workspace = true
 wgpu.workspace = true

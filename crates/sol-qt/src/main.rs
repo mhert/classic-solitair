@@ -43,6 +43,9 @@
 
 mod app;
 mod bridge;
+// Unused until the Qt Bridge port wires it in; removed with that change.
+#[allow(dead_code)]
+mod data_uri;
 mod offscreen;
 mod worker;
 
