@@ -110,6 +110,15 @@ cxx = "1"
 cxx-qt = "0.9"
 cxx-qt-lib = { version = "0.9", default-features = false, features = ["qt_full"] }
 cxx-qt-build = "0.9"
+# sol-qt's Qt6/QML integration: Qt Bridge for Rust (Qt Group). Plain
+# `#[qobject]` Rust types exposed to QML — no build script, no generated
+# C++, no unsafe in our code. Technology preview, so pinned to the minor
+# version; needs Qt >= 6.10 (6.12 recommended). Dual-licensed
+# Qt-Commercial OR LGPL-3.0-only — we take the LGPL arm.
+qtbridge = "0.4"
+# Standard-alphabet base64 for sol-qt's `data:` URIs (playfield frames as
+# BMP, card-back previews as PNG) — QML reads both through an `Image`.
+base64 = "0.22"
 # Safe zero-copy casts of the renderer's vertex/index/uniform structs to
 # the byte slices wgpu buffer uploads take.
 bytemuck = { version = "1", features = ["derive"] }
