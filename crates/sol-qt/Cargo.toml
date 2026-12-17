@@ -27,14 +27,16 @@ tempfile.workspace = true
 [lints]
 workspace = true
 
-# cargo-deb reads this. Depends are filled per-distro by the release job's
-# --depends override (Qt6 package names differ between Ubuntu and Debian);
-# the assets below are distro-independent.
+# cargo-deb reads this; the release job builds the package on Ubuntu 26.04.
+# $auto covers the Qt shared libraries the binary links, but not the QML
+# modules the chrome imports at runtime (QtQuick, QtQuick.Controls,
+# QtQuick.Layouts and what they load), so those are listed explicitly.
 [package.metadata.deb]
 name = "classic-solitair"
 maintainer = "mhert <mathias@mh.cx>"
 section = "games"
 priority = "optional"
+depends = "$auto, qml6-module-qtqml, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-layouts, qml6-module-qtquick-templates, qml6-module-qtquick-window"
 assets = [
     ["target/release/sol-qt", "usr/bin/classic-solitair", "755"],
     ["target/release/soltool", "usr/bin/soltool", "755"],
