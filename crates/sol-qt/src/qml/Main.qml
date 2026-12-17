@@ -68,13 +68,45 @@ ApplicationWindow {
         }
     }
 
+    // The application core: a non-visual object. Everything visual about
+    // the playfield lives in playfieldView below.
     Playfield {
         id: playfield
+        onWonChanged: if (playfield.won) gameWonDialog.open()
+        onFrameSourceChanged: frameImage.offer()
+    }
+
+    Item {
+        id: playfieldView
         anchors.fill: parent
-        // The frame image is already at physical resolution; never let
-        // the scene graph smooth it (parity: zero smoothing).
-        smooth: false
         focus: true
+
+        // The rendered frame, already at physical resolution: shown 1:1,
+        // never smoothed (parity: zero smoothing). retainWhileLoading
+        // keeps the previous frame up until the next one is decoded, so
+        // frame swaps never flash.
+        //
+        // Back-pressure: a new source cancels a load still in flight, so
+        // binding `source` straight to `frameSource` would let a fast run
+        // of frames starve the display entirely. Instead a frame is handed
+        // over only once the previous one has finished loading — always
+        // the newest one — so under load frames are dropped, never the
+        // picture frozen.
+        Image {
+            id: frameImage
+            anchors.fill: parent
+            smooth: false
+            mipmap: false
+            cache: false
+            retainWhileLoading: true
+            fillMode: Image.Stretch
+
+            function offer() {
+                if (status !== Image.Loading && source.toString() !== playfield.frameSource)
+                    source = playfield.frameSource
+            }
+            onStatusChanged: if (status !== Image.Loading) offer()
+        }
 
         function sendSize() {
             playfield.viewResized(width, height, Screen.devicePixelRatio)
@@ -87,8 +119,6 @@ ApplicationWindow {
         // Any key lands running animations (deal, cascade), like the
         // original; menu shortcuts still fire through their Actions.
         Keys.onPressed: playfield.anyKey()
-
-        onWonChanged: if (playfield.won) gameWonDialog.open()
 
         MouseArea {
             anchors.fill: parent
@@ -330,6 +360,19 @@ ApplicationWindow {
         id: smokeQuit
         interval: 700
         onTriggered: {
+            // The playfield reaches the screen as a data: URI the render
+            // worker's frames are encoded into; by now (well after the
+            // resize timers) at least one frame must have arrived, at the
+            // view's exact physical size — anything else is a blurry or
+            // offset board.
+            if (playfield.frameSource === "")
+                appWindow.smokeFail("no playfield frame reached QML")
+            else if (frameImage.sourceSize.width !== Math.floor(playfieldView.width * Screen.devicePixelRatio)
+                     || frameImage.sourceSize.height !== Math.floor(playfieldView.height * Screen.devicePixelRatio))
+                appWindow.smokeFail("playfield frame not 1:1: frame "
+                                    + frameImage.sourceSize.width + "x" + frameImage.sourceSize.height
+                                    + ", view " + playfieldView.width + "x" + playfieldView.height
+                                    + " @" + Screen.devicePixelRatio + ", image status " + frameImage.status)
             aboutDialog.close()
             gameWonDialog.close()
             selectGameDialog.close()
