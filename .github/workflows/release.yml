@@ -158,7 +158,8 @@ jobs:
         with: { name: windows, path: "classic-solitair-*-x86_64-*" }
 
   # Linux: a single build feeds the AppImage, and a source tarball rides along
-  # beside it. Built on 22.04 with Qt 6.7.2 from aqt (bundled), so the AppImage
+  # beside it. Built on 22.04 with Qt 6.12 from aqt (bundled; Qt Bridge needs
+  # Qt >= 6.10, and aqt's 6.12 binaries need only glibc 2.34), so the AppImage
   # runs on any recent glibc without the runner's system Qt. The distro-native
   # .deb and Arch packages are built separately below, in their own distro
   # environments — that is what lets them link the distro's own Qt, so they
@@ -172,27 +173,15 @@ jobs:
           ref: ${{ needs.prepare.outputs.ref || github.sha }}
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - name: Install Qt via aqt
-        run: |
-          sudo apt-get update
-          # Dev GL/EGL, not just runtime: aqt's Qt links with -lGL, and the
-          # libGL.so linker symlink only ships in the -dev packages.
-          sudo apt-get install -y --no-install-recommends \
-            libgl-dev libegl-dev libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libglib2.0-0 \
-            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render-util0 libxcb-shape0 libxcb-xkb1 libxcb-util1 \
-            mesa-vulkan-drivers libgl1-mesa-dri
-          pipx install aqtinstall
-          # The linux desktop arch is named linux_gcc_64 for Qt >= 6.7 (plain
-          # gcc_64 matches nothing); glob the created directory rather than
-          # assuming what it is named on disk.
-          aqt install-qt linux desktop 6.7.2 linux_gcc_64 -O "$PWD/Qt"
-          qt=$(ls -d "$PWD"/Qt/6.7.2/*/); qt="${qt%/}"
-          echo "$qt/bin" >> "$GITHUB_PATH"
-          echo "QMAKE=$qt/bin/qmake6" >> "$GITHUB_ENV"
-          # linuxdeploy resolves the binary's Qt dependencies through the loader
-          # path, so the aqt Qt libraries must be discoverable there.
-          echo "LD_LIBRARY_PATH=$qt/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      # linuxdeploy resolves the binary's Qt dependencies through the loader
+      # path, which the action points at the aqt Qt libraries. The xcb
+      # libraries are what the bundled xcb platform plugin loads.
+      - uses: ./.github/actions/install-qt
+        with:
+          extra-packages: >-
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0
+            libxcb-xkb1 libxcb-util1 mesa-vulkan-drivers libgl1-mesa-dri
       - name: Build (once)
         run: cargo build --release -p sol-qt -p soltool
       - name: Assemble AppDir
@@ -204,7 +193,7 @@ jobs:
           cp packaging/linux/classic-solitair.svg AppDir/usr/share/icons/hicolor/scalable/apps/
       - name: linuxdeploy + Qt plugin (bundles Qt into the AppDir)
         env:
-          QML_SOURCES_PATHS: crates/sol-qt/qml
+          QML_SOURCES_PATHS: crates/sol-qt/src/qml
           # Bundle the offscreen platform plugin as well; linuxdeploy-plugin-qt
           # ships only xcb by default, so the offscreen smoke (and any headless
           # use) would otherwise find no usable platform plugin.
@@ -256,17 +245,17 @@ jobs:
             Classic_Solitair-*-x86_64.AppImage
             classic-solitair-*.tar.gz
 
-  # Distro-native Debian/Ubuntu packages: each builds in its own distro
-  # container so the binary links that distro's Qt6 and the Depends resolve
-  # (the package names differ between them via Debian's t64 transition).
+  # Distro-native Ubuntu package: builds in its own distro container so the
+  # binary links that distro's Qt6 and the Depends resolve. Only Ubuntu 26.04
+  # (Qt 6.10) qualifies: Qt Bridge needs Qt >= 6.10, which Debian 13 (Qt 6.8)
+  # and Ubuntu 24.04 (Qt 6.4) do not ship.
   deb:
     needs: prepare
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
-          - { image: "ubuntu:24.04", tag: ubuntu24.04 }
-          - { image: "debian:13", tag: debian13 }
+          - { image: "ubuntu:26.04", tag: ubuntu26.04 }
     container: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -277,8 +266,11 @@ jobs:
           apt-get update
           # ca-certificates: the container has none, so the rustup installer's
           # HTTPS download fails with a curl (77) certificate error otherwise.
+          # The *-private-dev packages: Qt Bridge's C++ glue includes Qt's
+          # private headers (private/qobject_p.h, private/qqmldata_p.h).
           apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
-            qt6-base-dev qt6-declarative-dev qml6-module-qtquick
+            qt6-base-dev qt6-declarative-dev qt6-base-private-dev qt6-declarative-private-dev \
+            qml6-module-qtquick
           # gh is not in the distro repos, and the release upload runs inside
           # this container, so install it from GitHub's apt repository.
           install -d -m 0755 /etc/apt/keyrings
@@ -296,9 +288,8 @@ jobs:
         run: |
           . "$HOME/.cargo/env"
           cargo build --release -p sol-qt -p soltool
-          # Depends come from [package.metadata.deb] ($auto + the QML modules);
-          # cargo-deb resolves $auto here via dpkg-shlibdeps against this
-          # distro's own Qt, so one metadata line is correct for both.
+          # Depends come from [package.metadata.deb]; cargo-deb resolves $auto
+          # here via dpkg-shlibdeps against this distro's own Qt.
           cargo deb -p sol-qt --no-build --deb-version "$VERSION"
           mv target/debian/*.deb "classic-solitair_${VERSION}_amd64_${{ matrix.tag }}.deb"
       - name: Inspect
@@ -350,8 +341,8 @@ jobs:
         # Build the exact package Arch users consume, and fail the release if it
         # does not build — shipping an unverified PKGBUILD is how a broken recipe
         # reached users before. This must run in a clean Arch container because
-        # makepkg enables LTO by default, and LTO makes the cc crate emit cxx-qt's
-        # C++ shims as GCC LTO objects that rustc's bundled rust-lld cannot link;
+        # makepkg enables LTO by default, and LTO makes the cc crate emit Qt Bridge's
+        # C++ glue as GCC LTO objects that rustc's bundled rust-lld cannot link;
         # the PKGBUILD disables it with options=(!lto). namcap stays advisory.
         run: |
           sudo -u builder namcap PKGBUILD || true

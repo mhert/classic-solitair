@@ -1,0 +1,39 @@
+name: Install Qt via aqt
+description: >
+  Install a desktop Qt from qt.io with aqtinstall and point the build
+  (QMAKE) and the runtime loader (PATH, LD_LIBRARY_PATH) at it. sol-qt
+  binds Qt through Qt Bridge for Rust, which needs Qt >= 6.10; the
+  runners' apt Qt is older, so every job that builds sol-qt uses this.
+inputs:
+  version:
+    description: Qt version to install.
+    default: "6.12.1"
+  extra-packages:
+    description: Additional apt packages the job needs at runtime (space-separated).
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        QT_VERSION: ${{ inputs.version }}
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+      run: |
+        sudo apt-get update
+        # Dev GL/EGL, not just runtime: aqt's Qt links with -lGL, and the
+        # libGL.so linker symlink only ships in the -dev packages. aqt ships
+        # only Qt's own binaries, so the system libraries QtGui/QtQuick load
+        # at runtime come from apt too.
+        # shellcheck disable=SC2086 # EXTRA_PACKAGES is a word list on purpose.
+        sudo apt-get install -y --no-install-recommends \
+          libgl-dev libegl-dev libxkbcommon0 libfontconfig1 libdbus-1-3 libglib2.0-0 \
+          $EXTRA_PACKAGES
+        pipx install aqtinstall
+        # The linux desktop arch is named linux_gcc_64 for Qt >= 6.7 (plain
+        # gcc_64 matches nothing); glob the created directory rather than
+        # assuming what it is named on disk.
+        aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$RUNNER_TEMP/Qt"
+        qt=$(ls -d "$RUNNER_TEMP/Qt/$QT_VERSION"/*/); qt="${qt%/}"
+        echo "$qt/bin" >> "$GITHUB_PATH"
+        echo "QMAKE=$qt/bin/qmake6" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$qt/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"

@@ -34,6 +34,10 @@ allow = [
     # option-ext (transitive dep of `directories`): file-level copyleft,
     # GPL-compatible.
     "MPL-2.0",
+    # qtbridge and its qtbridge-* crates (sol-qt's QML integration):
+    # `LicenseRef-Qt-Commercial OR LGPL-3.0-only`; we take the LGPL arm,
+    # which is GPL-3.0-compatible.
+    "LGPL-3.0-only",
 ]
 
 [bans]

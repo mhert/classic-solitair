@@ -1,5 +1,5 @@
 //! `sol-qt` — the Linux frontend: Qt6/QML chrome around a wgpu-rendered
-//! playfield, integrated via cxx-qt. All chrome (menus, dialogs, status
+//! playfield, integrated via Qt Bridge for Rust. All chrome (menus, dialogs, status
 //! bar) is QML calling the presenter's API through one bridge object;
 //! this binary contains zero game logic.
 //!
@@ -23,26 +23,33 @@
 //! and overlays stacked over the playfield region (the classic airspace
 //! problem).
 //!
-//! (b) **Offscreen wgpu, texture imported into the QML scene graph.**
-//! The playfield renders on a headless wgpu device into a persistent
-//! canvas texture (the same device/readback path the renderer's
-//! golden-image tests exercise on lavapipe, llvmpipe, and real
-//! hardware), is read back, and enters the scene graph as an ordinary
-//! image texture through a `QQuickPaintedItem`. No windowing-system
-//! code at all, so Wayland and X11 (and a pure-software GL stack)
-//! behave identically; QML popups, overlays, and dialogs compose over
-//! the playfield like over any other item.
+//! (b) **Offscreen wgpu, frames handed to QML as images.** The
+//! playfield renders on a headless wgpu device into a persistent canvas
+//! texture (the same device/readback path the renderer's golden-image
+//! tests exercise on lavapipe, llvmpipe, and real hardware) and is read
+//! back as RGBA bytes. Each frame is encoded as an uncompressed BMP
+//! `data:` URI (`data_uri::bmp_data_uri`), published as the playfield
+//! object's `frameSource` property, and shown by an ordinary QML `Image`
+//! with smoothing off. No windowing-system code at all, so Wayland and
+//! X11 (and a pure-software GL stack) behave identically; QML popups,
+//! overlays, and dialogs compose over the playfield like over any other
+//! item.
+//!
+//! The `data:` URI hop exists because Qt Bridge for Rust exposes no
+//! painted item, `QImage`, or image provider — only properties, slots,
+//! and signals. BMP rather than PNG keeps the per-frame encode to a
+//! header plus a byte swizzle.
 //!
 //! **Decision: (b).** The cost is a per-frame GPU→CPU→GPU copy of the
-//! playfield (a few MB at typical sizes — well within what raster Qt
-//! UIs move per frame); the win is that the platform-specific failure
-//! surface is zero. True zero-copy sharing (dma-buf / external-memory
+//! playfield plus the URI encode/decode (a few MB at typical sizes); the
+//! win is that the platform-specific failure surface is zero. True zero-copy sharing (dma-buf / external-memory
 //! import into the scene graph) was rejected for the same reason (a)
 //! was: it trades a bounded, portable cost for driver- and
 //! compositor-specific fragility.
 
 mod app;
 mod bridge;
+mod data_uri;
 mod offscreen;
 mod worker;
 
@@ -51,7 +58,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use anyhow::{Context, anyhow};
-use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QUrl};
+use qtbridge::QApp;
 use sol_engine::Seed;
 
 const HELP: &str = "\
@@ -104,13 +111,26 @@ impl Cli {
     }
 }
 
-/// The parsed CLI, for the bridge's `Initialize` (QML instantiates the
+/// The parsed CLI, for the playfield's construction hook (QML instantiates the
 /// playfield, so constructor arguments cannot carry these).
 static CLI: OnceLock<Cli> = OnceLock::new();
 
 /// The process's parsed CLI arguments.
 pub(crate) fn cli() -> &'static Cli {
     CLI.get_or_init(Cli::default)
+}
+
+/// Where `include_bytes_qml!` puts `qml/Main.qml`.
+const MAIN_QML: &str = "qrc:/sol_qt/qml/Main.qml";
+
+/// Puts all five QML files into the Qt resource system. Main.qml finds
+/// the dialogs as same-directory types, and the playfield through the
+/// `ClassicSolitair` module `QApp::register` creates.
+// The macro's expansion builds each file's resource blob as a stack
+// array; this function holds nothing but that expansion.
+#[allow(clippy::large_stack_arrays)]
+fn register_qml_resources() {
+    qtbridge::include_bytes_qml!("qml", "sol_qt");
 }
 
 fn main() -> anyhow::Result<ExitCode> {
@@ -121,12 +141,12 @@ fn main() -> anyhow::Result<ExitCode> {
     }
     let _ = CLI.set(cli);
 
-    let mut app = QGuiApplication::new();
-    let mut engine = QQmlApplicationEngine::new();
-    if let Some(engine) = engine.as_mut() {
-        engine.load(&QUrl::from("qrc:/qt/qml/ClassicSolitair/qml/Main.qml"));
-    }
-    let code = app.as_mut().map_or(1, |app| app.exec());
+    let mut app = QApp::new();
+    register_qml_resources();
+    let code = app
+        .register::<bridge::qobject::Playfield>()
+        .load_qml_from_file(MAIN_QML)
+        .run();
     Ok(u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from))
 }
 
@@ -160,35 +180,22 @@ mod tests {
         assert!(args(&["--frobnicate"]).is_err(), "unknown flag");
     }
 
-    /// End-to-end QML smoke test: boots the real binary under Qt's
-    /// `offscreen` platform in `--smoke` mode, which instantiates the
-    /// full chrome — window, menus, and all four dialogs (they load
-    /// lazily, so only this exercises them) — while the wgpu → `QImage`
-    /// render loop runs, then exits. Any QML error (bad property,
-    /// missing type, broken binding) surfaces as a `<file>.qml:<line>`
-    /// diagnostic on stderr and fails the test.
-    ///
-    /// Lives in the binary's unit tests because the cxx-qt C++ archive
-    /// references bridge symbols that only the binary target carries —
-    /// a `tests/` integration target cannot link.
-    #[test]
-    fn smoke_boots_chrome_and_dialogs_headless() {
-        /// The card back the run boots on: not index 0, so that "the
-        /// dialog left the choice alone" is distinguishable from "the
-        /// dialog reset the choice".
-        const SEEDED_BACK: usize = 1;
-
+    /// Builds the real `sol-qt` binary and runs it headlessly under Qt's
+    /// `offscreen` platform with `args`, `data_dir` as its XDG data dir
+    /// (so callers can seed and inspect what the run reads and writes),
+    /// and any `env` extras.
+    fn run_smoke(
+        args: &[&str],
+        env: &[(&str, &str)],
+        data_dir: &std::path::Path,
+    ) -> std::process::Output {
         // `cargo test` only compiles and runs this test's own harness
         // binary — that harness is a separate build artifact from
-        // `target/debug/sol-qt`, the plain bin this test launches below, so
-        // a green `cargo test -p sol-qt` does not by itself prove the bin
-        // was rebuilt. This smoke lives in the bin's unit tests (rather
-        // than a `tests/` integration test cargo would rebuild for free)
-        // because cxx-qt's generated C++ archive references bridge symbols
-        // that only the bin target carries, and a `tests/` target cannot
-        // link against it. Without an explicit build here, an edit to the
-        // QML, this crate, or a dependency like `sol-session` could leave a
-        // stale `sol-qt` binary in place and this test would keep passing
+        // `target/debug/sol-qt`, the plain bin launched below, so a green
+        // `cargo test -p sol-qt` does not by itself prove the bin was
+        // rebuilt. Without an explicit build here, an edit to the QML, this
+        // crate, or a dependency like `sol-session` could leave a stale
+        // `sol-qt` binary in place and these tests would keep passing
         // against old code — do not "simplify" this call away. Driving a
         // real `cargo build` uses cargo's own dependency graph instead of
         // an mtime heuristic, so cross-crate staleness is covered too, and
@@ -219,42 +226,68 @@ mod tests {
             binary.display()
         );
 
-        let data_dir = tempfile::tempdir().expect("temp data dir");
-
-        // Boot the run on a card back that is not the first one, through
-        // the same settings document the frontend reads at startup:
-        // nothing can show that opening the Options dialog leaves the
-        // player's card back alone while that back is index 0, which is
-        // exactly what a picker resetting its own selection would land on.
-        let state_dir = data_dir.path().join("classic-solitair");
-        std::fs::create_dir_all(&state_dir).expect("creating the state directory");
-        let seeded = sol_session::Settings {
-            back_index: SEEDED_BACK,
-            ..sol_session::Settings::default()
-        };
-        std::fs::write(
-            state_dir.join("settings.json"),
-            seeded.to_bytes().expect("serializing the seeded settings"),
-        )
-        .expect("writing the seeded settings");
-
-        let output = std::process::Command::new(&binary)
-            .args(["--smoke", "--seed", "1"])
+        let mut command = std::process::Command::new(&binary);
+        command
+            .args(args)
             // Offscreen platform: no display server needed (CI-safe),
             // and an isolated XDG data dir so the self-test can never
             // touch a real autosave slot.
             .env("QT_QPA_PLATFORM", "offscreen")
-            .env("XDG_DATA_HOME", data_dir.path())
+            .env("XDG_DATA_HOME", data_dir)
             // Qt sends its messages to the systemd journal instead of
             // stderr whenever it is built against libsystemd and the
             // process was started from a journal-backed session — which
             // is the ordinary case on a Linux desktop, and would leave
             // every scan below reading an empty stream. This pins the
             // destination so QML diagnostics are actually observable.
-            .env("QT_FORCE_STDERR_LOGGING", "1")
-            .output()
-            .expect("running sol-qt --smoke");
+            .env("QT_FORCE_STDERR_LOGGING", "1");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        // Output goes to files rather than pipes so the polling wait below
+        // can never deadlock on a full pipe buffer.
+        let stdout_path = data_dir.join("smoke-stdout.log");
+        let stderr_path = data_dir.join("smoke-stderr.log");
+        command
+            .stdout(std::fs::File::create(&stdout_path).expect("creating stdout log"))
+            .stderr(std::fs::File::create(&stderr_path).expect("creating stderr log"));
+        let mut child = command.spawn().expect("running sol-qt");
 
+        // A QML error inside the smoke sequence's own timer handlers
+        // aborts that handler before it reaches `Qt.exit`, which would
+        // leave the app running forever; a hard deadline turns that into
+        // a failure that shows the error instead of a hung test.
+        let deadline = std::time::Instant::now() + SMOKE_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("polling sol-qt") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "sol-qt did not exit within {SMOKE_TIMEOUT:?}\nstderr:\n{}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        std::process::Output {
+            status,
+            stdout: std::fs::read(&stdout_path).expect("reading stdout log"),
+            stderr: std::fs::read(&stderr_path).expect("reading stderr log"),
+        }
+    }
+
+    /// How long one smoke run may take before it counts as hung. The
+    /// scripted sequence itself finishes in under two seconds; the rest
+    /// is headroom for a cold software-rendered GPU stack on CI.
+    const SMOKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Fails with the full stderr when the run shows a QML diagnostic
+    /// (always "<name>.qml:<line>"), a Rust-side "sol-qt:" failure, or a
+    /// QML self-check failure.
+    fn assert_clean_run(output: &std::process::Output) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -262,7 +295,6 @@ mod tests {
             "smoke run failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status
         );
-        // A QML diagnostic always carries "<name>.qml:<line>".
         let qml_diagnostic = stderr.lines().find(|line| line.contains(".qml:"));
         assert_eq!(
             qml_diagnostic, None,
@@ -284,6 +316,43 @@ mod tests {
             smoke_failure, None,
             "QML self-check failures during smoke run:\n{stderr}"
         );
+    }
+
+    /// End-to-end QML smoke test: boots the real binary under Qt's
+    /// `offscreen` platform in `--smoke` mode, which instantiates the
+    /// full chrome — window, menus, and all four dialogs (they load
+    /// lazily, so only this exercises them) — while the wgpu → `data:`
+    /// URI render loop runs, then exits. Any QML error (bad property,
+    /// missing type, broken binding) surfaces as a `<file>.qml:<line>`
+    /// diagnostic on stderr and fails the test.
+    #[test]
+    fn smoke_boots_chrome_and_dialogs_headless() {
+        /// The card back the run boots on: not index 0, so that "the
+        /// dialog left the choice alone" is distinguishable from "the
+        /// dialog reset the choice".
+        const SEEDED_BACK: usize = 1;
+
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+
+        // Boot the run on a card back that is not the first one, through
+        // the same settings document the frontend reads at startup:
+        // nothing can show that opening the Options dialog leaves the
+        // player's card back alone while that back is index 0, which is
+        // exactly what a picker resetting its own selection would land on.
+        let state_dir = data_dir.path().join("classic-solitair");
+        std::fs::create_dir_all(&state_dir).expect("creating the state directory");
+        let seeded = sol_session::Settings {
+            back_index: SEEDED_BACK,
+            ..sol_session::Settings::default()
+        };
+        std::fs::write(
+            state_dir.join("settings.json"),
+            seeded.to_bytes().expect("serializing the seeded settings"),
+        )
+        .expect("writing the seeded settings");
+
+        let output = run_smoke(&["--smoke", "--seed", "1"], &[], data_dir.path());
+        assert_clean_run(&output);
 
         // The exit contract (wired through Main.qml's smokeQuit timer
         // calling autosaveOnExit) must have written settings.json under
@@ -323,5 +392,46 @@ mod tests {
             window.width >= 400 && window.height >= 300,
             "persisted geometry below the clamp floor: {window:?}"
         );
+    }
+
+    /// The same run at a device pixel ratio of 2: the playfield frame
+    /// must still map 1:1 onto device pixels (Main.qml's smoke checks
+    /// compare the frame size against the view's physical size).
+    #[test]
+    fn smoke_boots_at_double_scale() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let output = run_smoke(
+            &["--smoke", "--seed", "1"],
+            &[("QT_SCALE_FACTOR", "2")],
+            data_dir.path(),
+        );
+        assert_clean_run(&output);
+    }
+
+    /// A theme that cannot load leaves the core unstarted: the window
+    /// still comes up, reports the failure, and exits cleanly — with no
+    /// QML errors from bindings reading an empty playfield.
+    #[test]
+    fn smoke_survives_startup_failure() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let output = run_smoke(
+            &["--smoke", "--theme", "/nonexistent-theme"],
+            &[],
+            data_dir.path(),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("sol-qt: startup failed"),
+            "stderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.lines().any(|line| line.contains(".qml:")),
+            "QML errors:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("smoke check failed"),
+            "smoke self-check failed:\n{stderr}"
+        );
+        assert!(output.status.success(), "stderr:\n{stderr}");
     }
 }

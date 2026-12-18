@@ -68,13 +68,57 @@ ApplicationWindow {
         }
     }
 
+    // The application core: a non-visual object. Everything visual about
+    // the playfield lives in playfieldView below.
     Playfield {
         id: playfield
+        onWonChanged: if (playfield.won) gameWonDialog.open()
+        onFrameSourceChanged: {
+            frameImage.framePending = true
+            frameImage.offer()
+        }
+    }
+
+    Item {
+        id: playfieldView
         anchors.fill: parent
-        // The frame image is already at physical resolution; never let
-        // the scene graph smooth it (parity: zero smoothing).
-        smooth: false
         focus: true
+
+        // The rendered frame, already at physical resolution: shown 1:1,
+        // never smoothed (parity: zero smoothing). retainWhileLoading
+        // keeps the previous frame up until the next one is decoded, so
+        // frame swaps never flash.
+        //
+        // Back-pressure: a new source cancels a load still in flight, so
+        // binding `source` straight to `frameSource` would let a fast run
+        // of frames starve the display entirely. Instead a frame is handed
+        // over only once the previous one has finished loading — always
+        // the newest one — so under load frames are dropped, never the
+        // picture frozen. `framePending` tracks "a frame newer than the
+        // shown one exists" so the multi-megabyte URI is read once per
+        // hand-over and never compared. Decoding runs off the GUI thread
+        // (asynchronous), so input and the render tick keep flowing while
+        // a frame decodes.
+        Image {
+            id: frameImage
+            anchors.fill: parent
+            smooth: false
+            mipmap: false
+            cache: false
+            asynchronous: true
+            retainWhileLoading: true
+            fillMode: Image.Stretch
+
+            property bool framePending: false
+
+            function offer() {
+                if (framePending && status !== Image.Loading) {
+                    framePending = false
+                    source = playfield.frameSource
+                }
+            }
+            onStatusChanged: if (status !== Image.Loading) offer()
+        }
 
         function sendSize() {
             playfield.viewResized(width, height, Screen.devicePixelRatio)
@@ -87,8 +131,6 @@ ApplicationWindow {
         // Any key lands running animations (deal, cascade), like the
         // original; menu shortcuts still fire through their Actions.
         Keys.onPressed: playfield.anyKey()
-
-        onWonChanged: if (playfield.won) gameWonDialog.open()
 
         MouseArea {
             anchors.fill: parent
@@ -144,7 +186,8 @@ ApplicationWindow {
         }
     }
 
-    // Status messages fade after a moment.
+    // Status messages fade after a moment — except a failed startup's,
+    // the only explanation for the blank playfield behind it.
     Timer {
         id: statusClear
         interval: 4000
@@ -153,7 +196,7 @@ ApplicationWindow {
     Connections {
         target: playfield
         function onStatusMessageChanged() {
-            if (playfield.statusMessage !== "")
+            if (playfield.statusMessage !== "" && playfield.coreRunning)
                 statusClear.restart()
         }
     }
@@ -315,9 +358,10 @@ ApplicationWindow {
             // 0 default, or some nonsensical value) — not a proof that the
             // GridView/Image bindings actually re-evaluate on a later
             // change, which would need a second theme with a different
-            // card size that this single-theme smoke run never loads.
-            if (playfield.backCellWidth <= 0 || playfield.backCellWidth > 2048
-                    || playfield.backCellHeight <= 0 || playfield.backCellHeight > 2048)
+            // card size that this single-theme smoke run never loads. A
+            // failed startup has no theme, hence no cells, to check.
+            if (playfield.coreRunning && (playfield.backCellWidth <= 0 || playfield.backCellWidth > 2048
+                    || playfield.backCellHeight <= 0 || playfield.backCellHeight > 2048))
                 appWindow.smokeFail("card back cell size is implausible: "
                                     + playfield.backCellWidth + "x" + playfield.backCellHeight)
             selectGameDialog.open()
@@ -329,7 +373,46 @@ ApplicationWindow {
     Timer {
         id: smokeQuit
         interval: 700
+        // Polls until the frame has caught up with the last resize, then
+        // checks and quits. Catching up takes a slow (debug, software-
+        // rendered, loaded) machine longer than a fast one; the 15 s
+        // ceiling only bounds a run whose frames never catch up, which
+        // then fails the 1:1 check below.
+        property int polls: 0
+        readonly property int maxPolls: 75
+        function frameAtViewSize() {
+            return playfield.frameSource !== ""
+                && frameImage.status === Image.Ready
+                && frameImage.sourceSize.width === Math.floor(playfieldView.width * Screen.devicePixelRatio)
+                && frameImage.sourceSize.height === Math.floor(playfieldView.height * Screen.devicePixelRatio)
+        }
         onTriggered: {
+            if (playfield.coreRunning && !frameAtViewSize() && polls < maxPolls) {
+                polls += 1
+                interval = 200
+                start()
+                return
+            }
+            // The playfield reaches the screen as a data: URI the render
+            // worker's frames are encoded into; at least one frame must
+            // have arrived, at the view's exact physical size — anything
+            // else is a blurry or offset board.
+            // A core that failed to start leaves its "Startup failed"
+            // message as the only explanation for the blank playfield, so
+            // it must stay: no pending auto-clear may wipe it.
+            if (!playfield.coreRunning) {
+                if (playfield.statusMessage === "" || statusClear.running)
+                    appWindow.smokeFail("startup failure message will not stay: \""
+                                        + playfield.statusMessage + "\", clear pending "
+                                        + statusClear.running)
+            } else if (playfield.frameSource === "")
+                appWindow.smokeFail("no playfield frame reached QML")
+            else if (frameImage.sourceSize.width !== Math.floor(playfieldView.width * Screen.devicePixelRatio)
+                     || frameImage.sourceSize.height !== Math.floor(playfieldView.height * Screen.devicePixelRatio))
+                appWindow.smokeFail("playfield frame not 1:1: frame "
+                                    + frameImage.sourceSize.width + "x" + frameImage.sourceSize.height
+                                    + ", view " + playfieldView.width + "x" + playfieldView.height
+                                    + " @" + Screen.devicePixelRatio + ", image status " + frameImage.status)
             aboutDialog.close()
             gameWonDialog.close()
             selectGameDialog.close()
